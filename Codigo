@@ -1,0 +1,595 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, onSnapshot, addDoc, serverTimestamp } from 'firebase/firestore';
+import { BookOpen, Calendar, Clock, MapPin, User, Send, Star, MessageSquare, Sparkles, Brain } from 'lucide-react';
+
+// ============================================================================
+// CONFIGURACIÓN DE FIREBASE (No modificar la estructura base)
+// ============================================================================
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// ============================================================================
+// NÚMERO DE WHATSAPP (¡Modifica esto con tu número real!)
+// Formato: Código de país (505 para Nicaragua) + Número de teléfono
+// ============================================================================
+const WHATSAPP_NUMBER = "50581426926"; 
+
+// Helper para llamar a la API de Gemini con Exponential Backoff
+const callGemini = async (prompt) => {
+  const apiKey = ""; // La clave se provee automáticamente en el entorno
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+  const payload = { contents: [{ parts: [{ text: prompt }] }] };
+  const delays = [1000, 2000, 4000, 8000, 16000];
+  
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      const result = await response.json();
+      return result.candidates?.[0]?.content?.parts?.[0]?.text || "No se pudo generar respuesta.";
+    } catch (error) {
+      if (attempt >= 5) throw new Error("Fallo de conexión con la IA tras varios intentos.");
+      await new Promise(res => setTimeout(res, delays[attempt]));
+    }
+  }
+};
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [bookings, setBookings] = useState([]);
+  const [reviews, setReviews] = useState([]);
+  const [loadingDb, setLoadingDb] = useState(true);
+
+  // Estados de IA Gemini
+  const [studyGuide, setStudyGuide] = useState('');
+  const [isGeneratingGuide, setIsGeneratingGuide] = useState(false);
+  const [reviewSummary, setReviewSummary] = useState('');
+  const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+
+  // Estados del formulario de reserva
+  const [name, setName] = useState('');
+  const [date, setDate] = useState('');
+  const [duration, setDuration] = useState(1);
+  const [time, setTime] = useState('');
+  const [address, setAddress] = useState('');
+  const [subject, setSubject] = useState('Física');
+  const [topic, setTopic] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Estados del formulario de reseñas
+  const [reviewName, setReviewName] = useState('');
+  const [reviewStars, setReviewStars] = useState(5);
+  const [reviewComment, setReviewComment] = useState('');
+  const [isSubmittingReview, setIsSubmittingReview] = useState(false);
+
+  // Inicializar Autenticación
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Error al autenticar:", error);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // Cargar datos desde Firestore
+  useEffect(() => {
+    if (!user) return;
+
+    // Referencias a las colecciones públicas
+    const bookingsRef = collection(db, 'artifacts', appId, 'public', 'data', 'bookings');
+    const reviewsRef = collection(db, 'artifacts', appId, 'public', 'data', 'reviews');
+
+    const unsubBookings = onSnapshot(bookingsRef, (snap) => {
+      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setBookings(data);
+    }, (error) => console.error("Error cargando reservas:", error));
+
+    const unsubReviews = onSnapshot(reviewsRef, (snap) => {
+      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      // Ordenar localmente por fecha (los más recientes primero)
+      setReviews(data.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0)));
+      setLoadingDb(false);
+    }, (error) => console.error("Error cargando reseñas:", error));
+
+    return () => {
+      unsubBookings();
+      unsubReviews();
+    };
+  }, [user]);
+
+  // Formatear hora (Ej. 14 -> 2:00 PM)
+  const formatTime = (hour) => {
+    const ampm = hour >= 12 ? 'PM' : 'AM';
+    const h = hour % 12 || 12;
+    return `${h}:00 ${ampm}`;
+  };
+
+  // Calcular horas disponibles en tiempo real
+  const availableHours = useMemo(() => {
+    if (!date || !duration) return [];
+    
+    // Parsear fecha manteniendo la zona horaria local
+    const [year, month, dayStr] = date.split('-');
+    const d = new Date(year, month - 1, dayStr);
+    const dayOfWeek = d.getDay(); // 0 = Domingo, 1 = Lunes, ..., 6 = Sábado
+
+    let startHour, endHour;
+    if (dayOfWeek >= 1 && dayOfWeek <= 5) {
+      startHour = 14; // 2 PM
+      endHour = 17;   // 5 PM (Fin de la clase permitida)
+    } else if (dayOfWeek === 6) {
+      startHour = 6;  // 6 AM
+      endHour = 18;   // 6 PM
+    } else {
+      return []; // Domingo cerrado
+    }
+
+    // Filtrar reservas que coincidan con la fecha seleccionada
+    const dateBookings = bookings.filter(b => b.date === date);
+    let slots = [];
+
+    // Calcular posibles horas de inicio
+    for (let h = startHour; h <= endHour - duration; h++) {
+      const candStart = h;
+      const candEnd = h + duration;
+      let hasConflict = false;
+
+      // Verificar conflictos con reservas existentes (Regla: bloquear 1 hr antes y 1 hr después)
+      for (const b of dateBookings) {
+        const bStart = b.time;
+        const bEnd = b.time + b.duration;
+        const blockStart = bStart - 1; // 1 hr antes
+        const blockEnd = bEnd + 1;     // 1 hr después
+
+        // Lógica de intersección de rangos
+        if (candStart < blockEnd && candEnd > blockStart) {
+          hasConflict = true;
+          break;
+        }
+      }
+
+      if (!hasConflict) {
+        slots.push(h);
+      }
+    }
+    return slots;
+  }, [date, duration, bookings]);
+
+  // Manejar envío de reserva
+  const handleBookingSubmit = async (e) => {
+    e.preventDefault();
+    if (!time) {
+      alert("Por favor selecciona una hora disponible.");
+      return;
+    }
+    
+    setIsSubmitting(true);
+    try {
+      // 1. Guardar en Firestore
+      const bookingsRef = collection(db, 'artifacts', appId, 'public', 'data', 'bookings');
+      await addDoc(bookingsRef, {
+        name,
+        date,
+        time: parseInt(time),
+        duration: parseInt(duration),
+        address,
+        subject,
+        topic,
+        userId: user.uid,
+        createdAt: serverTimestamp()
+      });
+
+      // 2. Generar mensaje de WhatsApp
+      const endTime = formatTime(parseInt(time) + parseInt(duration));
+      const message = `Hola Chaco, quiero reservar una clase particular.%0A%0A*Detalles de la reserva:*%0A👤 *Nombre:* ${name}%0A📚 *Materia:* ${subject}%0A📝 *Tema:* ${topic}%0A📅 *Fecha:* ${date}%0A⏰ *Horario:* ${formatTime(parseInt(time))} a ${endTime} (${duration} horas)%0A📍 *Dirección:* ${address}%0A%0A¡Quedo a la espera de confirmación!`;
+      
+      const whatsappUrl = `https://wa.me/${81426926}?text=${message}`;
+      
+      // Limpiar formulario
+      setName(''); setDate(''); setTime(''); setTopic(''); setAddress(''); setDuration(1);
+      
+      // Redirigir a WhatsApp
+      window.open(whatsappUrl, '_blank');
+      
+    } catch (error) {
+      console.error("Error al reservar:", error);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // Manejar envío de reseña
+  const handleReviewSubmit = async (e) => {
+    e.preventDefault();
+    if (!reviewComment.trim()) return;
+    
+    setIsSubmittingReview(true);
+    try {
+      const reviewsRef = collection(db, 'artifacts', appId, 'public', 'data', 'reviews');
+      await addDoc(reviewsRef, {
+        name: reviewName || 'Anónimo',
+        stars: reviewStars,
+        comment: reviewComment,
+        userId: user.uid,
+        createdAt: serverTimestamp()
+      });
+      setReviewName('');
+      setReviewStars(5);
+      setReviewComment('');
+    } catch (error) {
+      console.error("Error al enviar reseña:", error);
+    } finally {
+      setIsSubmittingReview(false);
+    }
+  };
+
+  // Manejadores de IA (Gemini)
+  const handleGenerateGuide = async () => {
+    if (!topic) return;
+    setIsGeneratingGuide(true);
+    setStudyGuide('');
+    try {
+      const prompt = `Actúa como un profesor particular experto. Un estudiante quiere recibir clases de '${subject}' sobre el tema '${topic}'. Escribe una lista MUY BREVE (máximo 3 puntos, sin introducciones largas) de conceptos básicos que el estudiante debería repasar ANTES de la clase para aprovecharla al máximo. Usa un tono amigable.`;
+      const response = await callGemini(prompt);
+      setStudyGuide(response);
+    } catch (error) {
+      setStudyGuide("Hubo un error al generar la guía. Intenta de nuevo.");
+    } finally {
+      setIsGeneratingGuide(false);
+    }
+  };
+
+  const handleGenerateSummary = async () => {
+    if (reviews.length === 0) return;
+    setIsGeneratingSummary(true);
+    setReviewSummary('');
+    try {
+      const comments = reviews.map(r => r.comment).join(" | ");
+      const prompt = `Aquí tienes algunas opiniones de estudiantes sobre un profesor particular de matemáticas y física llamado Chaco: "${comments}". Escribe un resumen de máximo 2 oraciones destacando los puntos fuertes del profesor basándote SOLO en estos comentarios.`;
+      const response = await callGemini(prompt);
+      setReviewSummary(response);
+    } catch (error) {
+      setReviewSummary("Hubo un error al resumir las opiniones.");
+    } finally {
+      setIsGeneratingSummary(false);
+    }
+  };
+
+  // UI - Promedio de estrellas
+  const averageRating = reviews.length > 0 
+    ? (reviews.reduce((acc, curr) => acc + curr.stars, 0) / reviews.length).toFixed(1) 
+    : 0;
+
+  if (loadingDb) {
+    return <div className="min-h-screen flex items-center justify-center bg-gray-50"><div className="text-blue-600 font-bold text-xl animate-pulse">Cargando sistema Chaco...</div></div>;
+  }
+
+  return (
+    <div className="min-h-screen bg-gray-50 text-gray-800 font-sans">
+      {/* HEADER */}
+      <header className="bg-blue-700 text-white shadow-lg sticky top-0 z-10">
+        <div className="max-w-6xl mx-auto px-4 py-4 flex items-center gap-3">
+          <BookOpen size={32} className="text-blue-200" />
+          <div>
+            <h1 className="text-2xl font-bold leading-tight">Clases Particulares Chaco</h1>
+            <p className="text-blue-200 text-sm">Física y Matemáticas en Managua</p>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 py-8">
+        
+        {/* SECCIÓN PRINCIPAL: INFORMACIÓN Y FORMULARIO */}
+        <div className="grid md:grid-cols-2 gap-8 mb-12">
+          
+          {/* Columna Izquierda: Información */}
+          <div className="space-y-6">
+            <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
+              <h2 className="text-xl font-bold text-blue-800 mb-4 flex items-center gap-2">
+                <Clock className="text-blue-600" size={24}/> Horarios de Atención
+              </h2>
+              <ul className="space-y-3 text-gray-600">
+                <li className="flex justify-between items-center bg-blue-50 p-3 rounded-lg">
+                  <span className="font-semibold">Lunes a Viernes</span>
+                  <span>2:00 PM - 5:00 PM</span>
+                </li>
+                <li className="flex justify-between items-center bg-blue-50 p-3 rounded-lg">
+                  <span className="font-semibold">Sábados</span>
+                  <span>6:00 AM - 6:00 PM</span>
+                </li>
+                <li className="flex justify-between items-center bg-gray-100 p-3 rounded-lg">
+                  <span className="font-semibold">Domingos</span>
+                  <span className="text-red-500">Cerrado</span>
+                </li>
+              </ul>
+              <div className="mt-4 p-4 bg-yellow-50 rounded-lg text-sm text-yellow-800 border border-yellow-200">
+                <strong>Nota del sistema:</strong> Para garantizar la calidad y el traslado, el sistema bloquea automáticamente 1 hora antes y 1 hora después de cada clase reservada.
+              </div>
+            </div>
+
+            <div className="bg-blue-600 text-white p-6 rounded-2xl shadow-md text-center">
+              <h3 className="text-lg font-bold mb-2">Modalidad 100% Presencial</h3>
+              <p className="text-blue-100 mb-4">Clases a domicilio o en un punto acordado dentro de Managua.</p>
+              <div className="inline-flex items-center gap-2 bg-white text-blue-700 px-4 py-2 rounded-full font-bold">
+                <MapPin size={18} /> Managua, Nicaragua
+              </div>
+            </div>
+          </div>
+
+          {/* Columna Derecha: Formulario de Reserva */}
+          <div className="bg-white p-6 sm:p-8 rounded-2xl shadow-xl border-t-4 border-t-blue-600">
+            <h2 className="text-2xl font-bold text-gray-800 mb-6">Reserva tu Clase</h2>
+            
+            <form onSubmit={handleBookingSubmit} className="space-y-5">
+              {/* Nombre */}
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-1">Nombre Completo</label>
+                <div className="relative">
+                  <User className="absolute left-3 top-3 text-gray-400" size={18} />
+                  <input 
+                    type="text" required value={name} onChange={(e) => setName(e.target.value)}
+                    className="w-full pl-10 pr-4 py-2 bg-gray-50 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none transition-all"
+                    placeholder="Ej. Juan Pérez"
+                  />
+                </div>
+              </div>
+
+              {/* Materia y Tema */}
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">Materia</label>
+                  <select 
+                    value={subject} onChange={(e) => setSubject(e.target.value)}
+                    className="w-full px-4 py-2 bg-gray-50 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  >
+                    <option value="Física">Física</option>
+                    <option value="Matemáticas">Matemáticas</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">Tema Específico</label>
+                  <input 
+                    type="text" required value={topic} onChange={(e) => setTopic(e.target.value)}
+                    className="w-full px-4 py-2 bg-gray-50 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    placeholder="Ej. Álgebra, Dinámica"
+                  />
+                  
+                  {/* Botón de IA para el tema */}
+                  {topic.length > 2 && (
+                    <div className="mt-2">
+                      <button 
+                        type="button" onClick={handleGenerateGuide} disabled={isGeneratingGuide}
+                        className="text-sm flex items-center gap-1 text-purple-600 hover:text-purple-800 font-medium disabled:opacity-50 transition-colors"
+                      >
+                        <Sparkles size={16} /> {isGeneratingGuide ? 'Generando...' : '✨ Sugerir Repaso Previo'}
+                      </button>
+                      {studyGuide && (
+                        <div className="mt-2 p-3 bg-purple-50 border border-purple-100 rounded-lg text-sm text-purple-900 shadow-sm">
+                          <strong className="flex items-center gap-1 mb-1"><Brain size={16} /> Prepárate para tu clase:</strong>
+                          <p className="whitespace-pre-wrap">{studyGuide}</p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Dirección */}
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-1">Dirección en Managua</label>
+                <div className="relative">
+                  <MapPin className="absolute left-3 top-3 text-gray-400" size={18} />
+                  <input 
+                    type="text" required value={address} onChange={(e) => setAddress(e.target.value)}
+                    className="w-full pl-10 pr-4 py-2 bg-gray-50 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    placeholder="Barrio, Residencial o punto de referencia"
+                  />
+                </div>
+              </div>
+
+              {/* Fecha y Duración */}
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">Fecha</label>
+                  <div className="relative">
+                    <Calendar className="absolute left-3 top-3 text-gray-400" size={18} />
+                    <input 
+                      type="date" required value={date} 
+                      min={new Date().toISOString().split('T')[0]} // No fechas pasadas
+                      onChange={(e) => { setDate(e.target.value); setTime(''); }}
+                      className="w-full pl-10 pr-2 py-2 bg-gray-50 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">Horas a recibir</label>
+                  <input 
+                    type="number" required min="1" max="5" value={duration} 
+                    onChange={(e) => { setDuration(e.target.value); setTime(''); }}
+                    className="w-full px-4 py-2 bg-gray-50 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {/* Selección de Hora (Dinámica) */}
+              {date && duration && (
+                <div className="bg-blue-50 p-4 rounded-xl border border-blue-100">
+                  <label className="block text-sm font-semibold text-blue-900 mb-2">Horarios Disponibles</label>
+                  {availableHours.length > 0 ? (
+                    <div className="grid grid-cols-3 gap-2">
+                      {availableHours.map(h => (
+                        <button
+                          type="button"
+                          key={h}
+                          onClick={() => setTime(h)}
+                          className={`py-2 px-2 text-sm rounded-lg font-medium transition-colors ${time === h ? 'bg-blue-600 text-white shadow-md' : 'bg-white text-blue-700 border border-blue-300 hover:bg-blue-100'}`}
+                        >
+                          {formatTime(h)}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-sm text-red-600 font-medium bg-red-50 p-2 rounded">
+                      No hay horarios disponibles para esta fecha y duración. Intenta otro día o menos horas.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Botón Submit */}
+              <button 
+                type="submit" 
+                disabled={isSubmitting || !time}
+                className="w-full bg-green-500 hover:bg-green-600 text-white font-bold py-3 px-4 rounded-xl shadow-lg hover:shadow-xl transition-all flex justify-center items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed mt-4"
+              >
+                {isSubmitting ? 'Procesando...' : (
+                  <>
+                    Reservar y Enviar a WhatsApp <Send size={20} />
+                  </>
+                )}
+              </button>
+            </form>
+          </div>
+        </div>
+
+        {/* SECCIÓN DE RESEÑAS */}
+        <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 sm:p-8">
+          <div className="flex flex-col md:flex-row md:items-center justify-between mb-8 border-b pb-4">
+            <div>
+              <h2 className="text-2xl font-bold text-gray-800 flex items-center gap-2">
+                <MessageSquare className="text-blue-600" /> Opiniones de Alumnos
+              </h2>
+              <p className="text-gray-500 text-sm mt-1">Descubre lo que dicen sobre las clases</p>
+            </div>
+            
+            {reviews.length > 0 && (
+              <div className="mt-4 md:mt-0 flex flex-col items-end gap-2">
+                <div className="flex items-center gap-3 bg-yellow-50 px-4 py-2 rounded-full border border-yellow-200">
+                  <div className="flex text-yellow-500">
+                    <Star size={20} fill="currentColor" />
+                  </div>
+                  <span className="font-bold text-lg text-yellow-800">{averageRating} / 5.0</span>
+                  <span className="text-sm text-yellow-600">({reviews.length} valoraciones)</span>
+                </div>
+                
+                {/* Botón IA para Resumir Opiniones */}
+                <button 
+                  onClick={handleGenerateSummary} disabled={isGeneratingSummary}
+                  className="text-xs flex items-center gap-1 bg-purple-100 text-purple-700 hover:bg-purple-200 px-3 py-1.5 rounded-full font-medium transition-colors disabled:opacity-50"
+                >
+                  <Sparkles size={14} /> {isGeneratingSummary ? 'Analizando...' : '✨ Resumir Opiniones con IA'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Cuadro del Resumen generado por IA */}
+          {reviewSummary && (
+            <div className="mb-8 p-4 bg-purple-50 border-l-4 border-purple-500 rounded-r-lg shadow-sm">
+              <h4 className="text-purple-800 font-bold flex items-center gap-2 mb-1">
+                <Brain size={18} /> Resumen de la IA sobre Profe Chaco:
+              </h4>
+              <p className="text-purple-900 text-sm italic">"{reviewSummary}"</p>
+            </div>
+          )}
+
+          <div className="grid md:grid-cols-2 gap-12">
+            {/* Lista de Reseñas */}
+            <div className="space-y-4 max-h-[500px] overflow-y-auto pr-2">
+              {reviews.length === 0 ? (
+                <p className="text-gray-500 italic text-center py-8 bg-gray-50 rounded-xl">Sé el primero en dejar tu opinión.</p>
+              ) : (
+                reviews.map((rev) => (
+                  <div key={rev.id} className="bg-gray-50 p-4 rounded-xl border border-gray-100">
+                    <div className="flex justify-between items-start mb-2">
+                      <span className="font-bold text-gray-800">{rev.name}</span>
+                      <div className="flex text-yellow-400">
+                        {[...Array(5)].map((_, i) => (
+                          <Star key={i} size={14} fill={i < rev.stars ? "currentColor" : "none"} className={i >= rev.stars ? "text-gray-300" : ""} />
+                        ))}
+                      </div>
+                    </div>
+                    <p className="text-gray-600 text-sm">{rev.comment}</p>
+                    {rev.createdAt && (
+                      <p className="text-xs text-gray-400 mt-2">
+                        {new Date(rev.createdAt.toMillis()).toLocaleDateString('es-ES')}
+                      </p>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Formulario de Nueva Reseña */}
+            <div className="bg-blue-50 p-6 rounded-xl border border-blue-100">
+              <h3 className="text-lg font-bold text-blue-900 mb-4">Deja tu valoración</h3>
+              <form onSubmit={handleReviewSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-sm font-semibold text-blue-800 mb-1">Tu Nombre</label>
+                  <input 
+                    type="text" value={reviewName} onChange={(e) => setReviewName(e.target.value)}
+                    className="w-full px-3 py-2 border border-blue-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    placeholder="Opcional"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-semibold text-blue-800 mb-1">Calificación</label>
+                  <div className="flex gap-2">
+                    {[1, 2, 3, 4, 5].map((star) => (
+                      <button
+                        type="button"
+                        key={star}
+                        onClick={() => setReviewStars(star)}
+                        className={`transition-colors ${star <= reviewStars ? 'text-yellow-500' : 'text-gray-300'}`}
+                      >
+                        <Star size={28} fill={star <= reviewStars ? "currentColor" : "none"} />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-sm font-semibold text-blue-800 mb-1">Comentario</label>
+                  <textarea 
+                    required value={reviewComment} onChange={(e) => setReviewComment(e.target.value)}
+                    className="w-full px-3 py-2 border border-blue-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none resize-none"
+                    rows="3" placeholder="¿Qué te pareció la clase?"
+                  ></textarea>
+                </div>
+                <button 
+                  type="submit" disabled={isSubmittingReview || !reviewComment.trim()}
+                  className="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-lg w-full transition-colors disabled:opacity-50"
+                >
+                  Publicar Opinión
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+      </main>
+
+      <footer className="bg-gray-800 text-gray-400 text-center py-6 mt-12 text-sm">
+        <p>© {new Date().getFullYear()} Clases Particulares Chaco. Todos los derechos reservados.</p>
+        <p>Managua, Nicaragua.</p>
+      </footer>
+    </div>
+  );
+}
